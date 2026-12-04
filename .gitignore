@@ -5,9 +5,10 @@ __pycache__/
 .venv/
 venv/
 
-# PyInstaller build artifacts
+# PyInstaller & local release zip artifacts
 build/
 dist/
+release/
 *.spec
 Defilade-CN-Patcher.exe
 

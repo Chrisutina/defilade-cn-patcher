@@ -9,7 +9,8 @@ python -m PyInstaller --noconfirm --onefile --console --name Defilade-CN-Patcher
 
 if exist "dist\Defilade-CN-Patcher.exe" (
     copy /Y "dist\Defilade-CN-Patcher.exe" "Defilade-CN-Patcher.exe" >nul
-    echo [完成] 已在项目根目录生成 Defilade-CN-Patcher.exe！
+    python tools\package_release.py
+    echo [完成] 已生成 Defilade-CN-Patcher.exe 与 release\ 整合压缩包！
 ) else (
     echo [失败] 未生成可执行文件，请检查上方输出。
 )

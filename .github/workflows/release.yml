@@ -35,6 +35,7 @@ jobs:
       - name: Assemble UTF-8 One-Click Release ZIP
         shell: pwsh
         env:
+          PYTHONUTF8: "1"
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python tools/package_release.py

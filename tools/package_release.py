@@ -5,7 +5,11 @@
 import hashlib
 import os
 from pathlib import Path
+import sys
 import zipfile
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_EXE = ROOT / "dist" / "Defilade-CN-Patcher.exe"

@@ -1,0 +1,18 @@
+# Local portable runtime & Python caches
+.runtime/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+Defilade-CN-Patcher.exe
+
+# Never commit proprietary game binaries or backups
+*.pck
+*.bak
+Defilade.exe
+*.dll

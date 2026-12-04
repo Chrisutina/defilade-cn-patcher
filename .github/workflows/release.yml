@@ -1,0 +1,70 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install zstandard pyinstaller
+
+      - name: Build standalone Defilade-CN-Patcher.exe
+        run: |
+          pyinstaller --noconfirm --onefile --console ^
+            --name Defilade-CN-Patcher ^
+            --add-data "data;data" ^
+            src/patcher.py
+
+      - name: Assemble One-Click Release Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag) { $tag = "dev" }
+          $pkgDir = "release/Defilade-CN-Patcher-$tag"
+          New-Item -ItemType Directory -Force -Path "$pkgDir/data" | Out-Null
+          Copy-Item "dist/Defilade-CN-Patcher.exe" "$pkgDir/"
+          Copy-Item "一键安装汉化.bat" "$pkgDir/"
+          Copy-Item "一键还原原版.bat" "$pkgDir/"
+          Copy-Item "data/*.json" "$pkgDir/data/"
+          Copy-Item "README.md" "$pkgDir/"
+          Copy-Item "LICENSE" "$pkgDir/"
+
+          $zipName = "Defilade-CN-Patcher-$tag-win64.zip"
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash
+          "$hash  $zipName" | Set-Content -Path "SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Defilade-CN-Patcher-win64
+          path: |
+            Defilade-CN-Patcher-*.zip
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Defilade-CN-Patcher-*.zip
+            SHA256SUMS.txt
+          generate_release_notes: true

@@ -27,6 +27,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install zstandard pyinstaller
 
+      - name: Run unit and data verification tests
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m unittest discover -s tests -v
+
       - name: Build standalone Defilade-CN-Patcher.exe
         shell: pwsh
         run: |
@@ -40,6 +47,13 @@ jobs:
         run: |
           python tools/package_release.py
 
+      - name: Extract Release Notes from CHANGELOG.md
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python tools/extract_release_notes.py --tag "${{ github.ref_name }}" --output release/RELEASE_NOTES.md
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -47,11 +61,13 @@ jobs:
           path: |
             release/Defilade-CN-Patcher-*.zip
             release/SHA256SUMS.txt
+            release/RELEASE_NOTES.md
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release/RELEASE_NOTES.md
           files: |
             release/Defilade-CN-Patcher-*.zip
             release/SHA256SUMS.txt

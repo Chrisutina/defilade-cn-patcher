@@ -48,19 +48,24 @@ python src/patcher.py --action restore --game-dir "D:\Steam\steamapps\common\Def
 
 ```text
 defilade-cn-patcher/
-├── 一键安装汉化.bat            # 双击一键备份并安装/更新汉化
-├── 一键还原原版.bat            # 双击秒级恢复英文原版 Defilade.pck
+├── 一键安装汉化.bat            # 双击一键备份并安装/更新汉化（优先直调同级 EXE）
+├── 一键还原原版.bat            # 双击秒级恢复英文原版 Defilade.pck（内置热修防降级保护）
+├── CHANGELOG.md                # 各版本更新说明
 ├── data/
-│   ├── zh_strings.json         # 4,858 条 GDSC 字节码界面、主菜单、指南、气泡与提示译文
+│   ├── zh_strings.json         # 4,976 条 GDSC 字节码界面、主菜单、HUD、指南、气泡与提示译文
 │   ├── zh_ui_atr.json          # 118 条按钮/标签层 TranslationServer 映射表
-│   └── tutorial_zh.json        # 10 段语音教程时间轴对齐字幕
+│   ├── tutorial_zh.json        # 10 段语音教程时间轴对齐字幕
+│   └── patch_notes_zh.json     # 游戏内更新日志（按版本号结构化合并，跨热修兼容）
 ├── src/
-│   ├── patcher.py              # 核心动态解析、安全筛查与尾部增量重打包引擎
-│   └── bootstrap.ps1           # 跨环境免安装启动引导脚本
+│   ├── patcher.py              # 核心动态解析、安全筛查、防降级校验与尾部增量重打包引擎
+│   └── bootstrap.ps1           # 纯源码环境免安装 Python 引导脚本
 ├── tools/
-│   └── build_exe_local.bat     # 本地打包免依赖 Defilade-CN-Patcher.exe 脚本
+│   ├── build_exe_local.bat     # 本地打包免依赖 Defilade-CN-Patcher.exe 脚本
+│   ├── package_release.py      # UTF-8 发行包组装与 SHA-256 校验脚本
+│   └── extract_release_notes.py # 从 CHANGELOG.md 提取指定版本 Release 说明
+├── tests/                      # 自动化防降级、词库占位符与发行包完整性测试
 └── .github/workflows/
-    └── release.yml             # GitHub Actions 自动构建发布流水线
+    └── release.yml             # GitHub Actions 自动测试、构建与发布流水线
 ```
 
 > **贡献提示**：修改 `data/zh_strings.json` 时，请务必保持句内 `%s`、`%d`、`%.0f`、`%.1f` 等格式化占位符的**数量、类型与先后顺序**与英文原句一致（补丁引擎内置自动校验，若占位符不匹配会自动跳过该条以防游戏运行报错）。
@@ -69,8 +74,8 @@ defilade-cn-patcher/
 
 ## 常见问题
 
-- **Q：Steam 更新游戏后汉化失效了怎么办？**  
-  A：Steam 更新会把 `Defilade.pck` 替换回新版原包。直接再双击一次 `一键安装汉化.bat`，脚本会自动识别出新版原包、刷新 `Defilade.pck.bak` 备份并重新注入汉化。
+- **Q：Steam 更新游戏后汉化失效了怎么办？能先点「一键还原原版」吗？**  
+  A：Steam 更新会把 `Defilade.pck` 替换回新版原包。**直接再双击一次 `一键安装汉化.bat`** 即可，脚本会通过目录表全量 MD5 识别新版原包、自动刷新 `Defilade.pck.bak` 备份并重新注入汉化。从 `v1.0.1` 起，「一键还原原版」内置防降级保护，若误在热修后的原版上点击还原，脚本会自动拦截以防旧 `.bak` 回退游戏版本。
 - **Q：中文显示成方框 `□□□` 怎么办？**  
   A：游戏内置动态字库默认通过 Windows DirectWrite 回退调用系统 `Microsoft YaHei`（微软雅黑），正常 Windows 10/11 中文系统无需额外装字体即可清晰混排显示。
 

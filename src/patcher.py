@@ -51,7 +51,7 @@ except ImportError:
         sys.exit(2)
 
 
-PATCH_VERSION = "1.0.0"
+PATCH_VERSION = "1.0.1"
 PATCH_MARKER_PATH = "zh_cn_patch_meta.json"
 M64 = 0xFFFFFFFFFFFFFFFF
 
@@ -426,6 +426,7 @@ class DefiladeCipher:
             "ver": f"{maj}.{mn}.{pat}",
             "file_base": file_base,
             "dir_off": dir_off,
+            "dir_md5": dir_md5,
             "entries": entries,
         }
 
@@ -730,6 +731,93 @@ def merge_tutorial_json(orig_bytes: bytes, zh_tut_obj: dict) -> bytes:
     return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
 
 
+def merge_patch_notes_json(orig_json_str: str, zh_notes_map: dict[str, str]) -> tuple[str, int]:
+    """按版本号合并游戏内更新日志 JSON 数组；未知的新热修版本原样保留，确保跨热修不失效。"""
+    if not zh_notes_map:
+        return orig_json_str, 0
+    try:
+        items = json.loads(orig_json_str)
+    except (ValueError, TypeError):
+        return orig_json_str, 0
+    if not isinstance(items, list):
+        return orig_json_str, 0
+
+    translated = 0
+    merged = []
+    for item in items:
+        if isinstance(item, dict):
+            ver = str(item.get("version", ""))
+            zh_text = zh_notes_map.get(ver)
+            if isinstance(zh_text, str) and zh_text and zh_text != item.get("text"):
+                new_item = dict(item)
+                new_item["text"] = zh_text
+                merged.append(new_item)
+                translated += 1
+                continue
+        merged.append(item)
+
+    if translated == 0:
+        return orig_json_str, 0
+    return json.dumps(merged, ensure_ascii=False, separators=(",", ":")), translated
+
+
+def compile_patch_notes_script(raw_gdsc: bytes, zh_notes_map: dict[str, str]) -> tuple[bytes, int]:
+    """安全编译 scripts/core/patch_notes.gdc：仅按版本号替换 BAKED 日志数组与 known issue 样式前缀。"""
+    if not zh_notes_map or raw_gdsc[:4] != b"GDSC":
+        return raw_gdsc, 0
+
+    ver, ulen = struct.unpack_from("<II", raw_gdsc, 4)
+    body = zstd_decompress(raw_gdsc[12:], ulen)
+    id_cnt, const_cnt, _, _ = struct.unpack_from("<4I", body, 0)
+    pos = 16
+    for _ in range(id_cnt):
+        ilen = struct.unpack_from("<I", body, pos)[0]
+        pos += 4 + ilen * 4
+    const_start = pos
+    consts: list[tuple[int, str | None]] = []
+    for _ in range(const_cnt):
+        pos, vt, val = skip_variant(body, pos)
+        consts.append((vt, val if vt == 4 else None))
+    const_end = pos
+
+    cidx_to_zh: dict[int, str] = {}
+    translated_versions = 0
+    for ci, (vt, val) in enumerate(consts):
+        if vt != 4 or not val:
+            continue
+        if val.lstrip().startswith("[") and '"version"' in val and '"text"' in val:
+            merged_json, count = merge_patch_notes_json(val, zh_notes_map)
+            if count > 0:
+                cidx_to_zh[ci] = merged_json
+                translated_versions += count
+
+    if translated_versions == 0:
+        return raw_gdsc, 0
+
+    for ci, (vt, val) in enumerate(consts):
+        if vt == 4 and val == "known issue":
+            cidx_to_zh[ci] = "已知问题"
+
+    pos = const_start
+    chunks: list[bytes] = []
+    for ci in range(len(consts)):
+        np, _, _ = skip_variant(body, pos)
+        if ci in cidx_to_zh:
+            chunks.append(encode_gdsc_string(cidx_to_zh[ci]))
+        else:
+            chunks.append(body[pos:np])
+        pos = np
+
+    new_body = body[:const_start] + b"".join(chunks) + body[const_end:]
+    v_pos = const_start
+    for _ in range(len(consts)):
+        v_pos, _, _ = skip_variant(new_body, v_pos)
+    if len(new_body) - v_pos != len(body) - const_end:
+        raise RuntimeError("字节码重装长度校验异常: scripts/core/patch_notes.gdc")
+
+    return b"GDSC" + struct.pack("<II", ver, len(new_body)) + zstd_compress(new_body), translated_versions
+
+
 # ============================================================================
 # 4. 安装与无损还原主流程
 # ============================================================================
@@ -763,12 +851,49 @@ def _body_matches_backup(pck_path: Path, bak_path: Path, orig_dir_off: int) -> b
     return True
 
 
-def restore_from_backup(cipher: DefiladeCipher, game_dir: Path) -> None:
+def backup_matches_original(pck_path: Path, cur_idx: dict, bak_path: Path, bak_idx: dict) -> bool:
+    """精确核验原版 Defilade.pck 与 Defilade.pck.bak 是否为同一构建（文件大小 + 目录表偏移 + 全量目录 MD5 + 数据区抽样）。"""
+    if not pck_path.is_file() or not bak_path.is_file():
+        return False
+    if is_pck_patched(bak_idx):
+        return False
+    if pck_path.stat().st_size != bak_path.stat().st_size:
+        return False
+    if bak_idx.get("dir_off") != cur_idx.get("dir_off"):
+        return False
+    cur_md5 = cur_idx.get("dir_md5")
+    bak_md5 = bak_idx.get("dir_md5")
+    if cur_md5 is None or bak_md5 != cur_md5:
+        return False
+    return _body_matches_backup(pck_path, bak_path, cur_idx["dir_off"])
+
+
+def restore_from_backup(cipher: DefiladeCipher, game_dir: Path) -> bool:
     pck_path = game_dir / "Defilade.pck"
     bak_path = game_dir / "Defilade.pck.bak"
+
+    cur_idx = cipher.read_pck_index(pck_path)
+    if not is_pck_patched(cur_idx):
+        stale_backup = False
+        if bak_path.is_file():
+            try:
+                bak_idx = cipher.read_pck_index(bak_path)
+                stale_backup = not backup_matches_original(pck_path, cur_idx, bak_path, bak_idx)
+            except Exception:
+                stale_backup = True
+        if stale_backup:
+            print(
+                "[安全拦截] 当前 Defilade.pck 已是未打补丁的英文原版（可能刚经 Steam 热修更新）。\n"
+                "          检测到旧备份 Defilade.pck.bak 与当前原版不一致，已阻止覆盖以防游戏版本降级！\n"
+                "          如需为新版安装汉化，请直接运行「一键安装汉化」（会自动刷新备份）。"
+            )
+        else:
+            print("[提示] 当前 Defilade.pck 已是纯净英文原版，无需还原。")
+        return False
+
     if not bak_path.is_file():
         print("[提示] 未找到备份文件 Defilade.pck.bak。若当前并非原版，请在 Steam 中验证游戏文件完整性。")
-        return
+        return False
 
     bak_idx = cipher.read_pck_index(bak_path)
     if is_pck_patched(bak_idx):
@@ -800,6 +925,7 @@ def restore_from_backup(cipher: DefiladeCipher, game_dir: Path) -> None:
     assert (not is_pck_patched(restored_idx)) and pck_path.stat().st_size == bak_size
     dt = time.perf_counter() - t0
     print(f"[成功] 已无损还原英文原版 Defilade.pck！（耗时 {dt:.2f} 秒）")
+    return True
 
 
 def install_patch(cipher: DefiladeCipher, game_dir: Path) -> None:
@@ -811,6 +937,8 @@ def install_patch(cipher: DefiladeCipher, game_dir: Path) -> None:
     zh_strings = json.loads((data_dir / "zh_strings.json").read_text(encoding="utf-8"))
     zh_atr = json.loads((data_dir / "zh_ui_atr.json").read_text(encoding="utf-8"))
     zh_tut = json.loads((data_dir / "tutorial_zh.json").read_text(encoding="utf-8"))
+    patch_notes_file = data_dir / "patch_notes_zh.json"
+    zh_patch_notes = json.loads(patch_notes_file.read_text(encoding="utf-8")) if patch_notes_file.is_file() else {}
 
     print("1/4 正在检测当前封包状态与原版备份 ...")
     cur_idx = cipher.read_pck_index(pck_path)
@@ -819,14 +947,10 @@ def install_patch(cipher: DefiladeCipher, game_dir: Path) -> None:
     if not currently_patched:
         # 当前 Defilade.pck 为纯净原版（首次安装或 Steam 刚更新了游戏版本） -> 自动建立/刷新完全匹配的 .bak 备份！
         need_copy = True
-        if bak_path.is_file() and bak_path.stat().st_size == pck_path.stat().st_size:
+        if bak_path.is_file():
             try:
                 b_idx = cipher.read_pck_index(bak_path)
-                if (
-                    b_idx["dir_off"] == cur_idx["dir_off"]
-                    and not is_pck_patched(b_idx)
-                    and _body_matches_backup(pck_path, bak_path, cur_idx["dir_off"])
-                ):
+                if backup_matches_original(pck_path, cur_idx, bak_path, b_idx):
                     need_copy = False
             except Exception:
                 need_copy = True
@@ -851,23 +975,35 @@ def install_patch(cipher: DefiladeCipher, game_dir: Path) -> None:
         cipher, bak_path, file_base, entries, zh_strings
     )
 
+    patch_notes_versions = 0
     with open(bak_path, "rb") as fb:
+        if zh_patch_notes and "scripts/core/patch_notes.gdc" in by_path:
+            orig_pn = cipher.read_pck_file(fb, file_base, by_path["scripts/core/patch_notes.gdc"])
+            new_pn, patch_notes_versions = compile_patch_notes_script(orig_pn, zh_patch_notes)
+            if patch_notes_versions > 0:
+                modified_blobs["scripts/core/patch_notes.gdc"] = new_pn
+                scripts_patched += 1
+
         if "Assets/Audio/tutorial/tutorial.json" in by_path:
             orig_tut = cipher.read_pck_file(fb, file_base, by_path["Assets/Audio/tutorial/tutorial.json"])
             modified_blobs["Assets/Audio/tutorial/tutorial.json"] = merge_tutorial_json(orig_tut, zh_tut)
 
         orig_proj = cipher.read_pck_file(fb, file_base, by_path["project.binary"])
         modified_blobs["project.binary"] = patch_project_binary(orig_proj, "res://zh_ui.res")
-        orig_enc_hdr = fb.read(40) if False else None
-
-    with open(bak_path, "rb") as fb:
+        fb.seek(0)
         orig_enc_hdr = fb.read(40)
 
     res_bytes = build_translation_rsrc_bytes(zh_atr, bak_idx["ver"])
     modified_blobs["zh_ui.res"] = res_bytes
 
     meta_bytes = json.dumps(
-        {"patch": "defilade-cn-patcher", "version": PATCH_VERSION, "scripts": scripts_patched, "consts": consts_patched},
+        {
+            "patch": "defilade-cn-patcher",
+            "version": PATCH_VERSION,
+            "scripts": scripts_patched,
+            "consts": consts_patched,
+            "patch_notes_versions": patch_notes_versions,
+        },
         ensure_ascii=False,
     ).encode("utf-8")
     modified_blobs[PATCH_MARKER_PATH] = meta_bytes
@@ -887,7 +1023,8 @@ def install_patch(cipher: DefiladeCipher, game_dir: Path) -> None:
             entries.append(ne)
             by_path[extra_p] = ne
 
-    print(f"    已安全编译 {scripts_patched} 个脚本（注入 {consts_patched} 处汉化常量）+ 语音教程字幕 + 按钮层翻译资源。")
+    pn_note = f" + {patch_notes_versions} 版更新日志" if patch_notes_versions else ""
+    print(f"    已安全编译 {scripts_patched} 个脚本（注入 {consts_patched} 处汉化常量）{pn_note} + 语音教程字幕 + 按钮层翻译资源。")
     print("3/4 正在执行双层流加密增量重打包 ...")
 
     write_cursor = (orig_dir_off + 15) & ~15
@@ -981,7 +1118,16 @@ def main() -> None:
         idx = cipher.read_pck_index(pck_path)
         patched_entry = is_pck_patched(idx)
         status_str = "已安装中文汉化" if patched_entry else "英文原版 (未打补丁)"
-        bak_str = "存在" if bak_path.is_file() else "尚未创建"
+        bak_str = "尚未创建"
+        if bak_path.is_file():
+            if not patched_entry:
+                try:
+                    b_idx = cipher.read_pck_index(bak_path)
+                    bak_str = "存在 (与当前原版一致)" if backup_matches_original(pck_path, idx, bak_path, b_idx) else "存在 (旧版备份，安装时将自动刷新)"
+                except Exception:
+                    bak_str = "存在 (无法校验，安装时将自动刷新)"
+            else:
+                bak_str = "存在"
         print(f"当前状态: {status_str}  |  引擎版本: Godot {idx['ver']}  |  原版备份: {bak_str}")
 
         action = args.action

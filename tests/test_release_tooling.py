@@ -45,11 +45,12 @@ class TestReleaseTooling(unittest.TestCase):
             dummy_exe.write_bytes(b"MZ" + b"\x00" * 64)
             out_dir = tmp_path / "release"
 
-            zip_path, sha256 = mod.package_release(ROOT, dummy_exe, "v1.0.1", out_dir)
+            zip_path, sha256 = mod.package_release(ROOT, dummy_exe, "v1.1.0", out_dir)
+            self.assertEqual(mod.default_tag(ROOT), "v1.1.0")
             self.assertTrue(zip_path.is_file())
             self.assertEqual(sha256, hashlib.sha256(zip_path.read_bytes()).hexdigest().upper())
 
-            prefix = "Defilade-CN-Patcher-v1.0.1"
+            prefix = "Defilade-CN-Patcher-v1.1.0"
             expected = {
                 f"{prefix}/Defilade-CN-Patcher.exe",
                 f"{prefix}/一键安装汉化.bat",
@@ -73,15 +74,21 @@ class TestReleaseTooling(unittest.TestCase):
         mod = _load_module("extract_release_notes", script)
 
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        v110 = mod.extract_notes(changelog, "v1.1.0")
+        self.assertIn("v1.1.0", v110)
+        self.assertIn("86/86", v110)
+        self.assertNotIn("## [v1.0.1]", v110)
+        self.assertFalse(v110.strip().endswith("---"), "Extracted release notes should strip trailing section divider")
+
         v101 = mod.extract_notes(changelog, "v1.0.1")
         self.assertIn("v1.0.1", v101)
         self.assertIn("27136715", v101)
         self.assertIn("bootstrap.ps1", v101)
         self.assertNotIn("## [v1.0.0]", v101)
-        self.assertFalse(v101.strip().endswith("---"), "Extracted release notes should strip trailing section divider")
+        self.assertFalse(v101.strip().endswith("---"))
 
         latest = mod.extract_notes(changelog, "main")
-        self.assertEqual(latest, v101)
+        self.assertEqual(latest, v110)
 
     def test_release_workflow_uses_changelog_body_and_runs_tests(self):
         wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

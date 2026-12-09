@@ -51,7 +51,7 @@ except ImportError:
         sys.exit(2)
 
 
-PATCH_VERSION = "1.0.1"
+PATCH_VERSION = "1.1.0"
 PATCH_MARKER_PATH = "zh_cn_patch_meta.json"
 M64 = 0xFFFFFFFFFFFFFFFF
 
@@ -74,6 +74,11 @@ DEV_LAB_SCRIPTS = {
     "scripts/modes/assault_test.gdc", "scripts/modes/benchmark.gdc",
 }
 
+STR_MATCH_CALLS = {
+    "begins_with", "ends_with", "contains", "containsn", "find", "rfind", "findn",
+    "trim_prefix", "trim_suffix", "replace", "replacen", "split", "rsplit", "match", "matchn",
+}
+
 UNSAFE_CALL_IDS = {
     "get", "has", "erase", "find_key", "get_or_add",
     "get_node", "get_node_or_null", "has_node", "find_child", "find_children", "is_class",
@@ -85,9 +90,56 @@ UNSAFE_CALL_IDS = {
     "get_value", "set_value", "has_section", "has_section_key",
     "add_theme_font_override", "add_theme_font_size_override", "add_theme_color_override",
     "add_theme_constant_override", "add_theme_stylebox_override", "add_theme_icon_override",
-    "get_theme_font", "set_shader_parameter", "get_shader_parameter",
+    "remove_theme_font_override", "remove_theme_font_size_override", "remove_theme_color_override",
+    "remove_theme_stylebox_override", "get_theme_font", "get_theme_font_size", "get_theme_color",
+    "get_theme_constant", "get_theme_stylebox", "has_theme_stylebox",
+    "set_shader_parameter", "get_shader_parameter",
+    "set_indexed", "get_indexed", "create_from_string", "compile",
     "is_in_group", "add_to_group", "get_nodes_in_group",
     "play", "has_animation",
+} | STR_MATCH_CALLS
+
+# 这些脚本中的字典直接以界面显示词作为查表键（如快捷键角标、老兵徽章、属性表悬停说明、排名配色），
+# 必须随显示文本同步替换字典键以保持查表一致。
+SYNCED_KEY_SCRIPTS = {
+    "scripts/ui/key_tips.gdc",
+    "scripts/ui/squad_pips.gdc",
+    "scripts/ui/ui_guide_stats.gdc",
+    "scripts/ui/general_league_board.gdc",
+    "scripts/ui/general_league_pane.gdc",
+}
+
+# 这些脚本中的纯展示常量数组（TOOL_NAME / KIND_NAME / CAT_WORD）仅用于界面渲染，
+# 允许豁免其他无关脚本对同名简写（如 campaign_glass 的 role == "GRAD"）造成的全局比较封锁。
+DISPLAY_ARRAY_SCRIPTS = {
+    "scripts/ui/command.gdc",
+    "scripts/ui/console_look.gdc",
+    "scripts/vehicles/vehicle.gdc",
+}
+DISPLAY_ARRAY_IDS = {"TOOL_NAME", "KIND_NAME", "CAT_WORD"}
+
+EXTRA_TARGET_SCRIPTS = {
+    "scripts/core/net.gdc",
+    "scripts/core/faction.gdc",
+    "scripts/core/match_config.gdc",
+    "scripts/core/clip_share.gdc",
+    "scripts/core/demo_front.gdc",
+    "scripts/core/early_access.gdc",
+    "scripts/core/net_garrison.gdc",
+    "scripts/core/net_game.gdc",
+    "scripts/core/net_command.gdc",
+    "scripts/core/rts_settings.gdc",
+    "scripts/core/perf_lab.gdc",
+    "scripts/core/perf_lab_switches.gdc",
+    "scripts/world/defence_line.gdc",
+    "scripts/world/trench.gdc",
+    "scripts/world/bunker.gdc",
+    "scripts/world/tank_pit.gdc",
+    "scripts/vehicles/vehicle.gdc",
+    "scripts/units/soldier_class.gdc",
+    "scripts/units/veterancy.gdc",
+    "scripts/ai/squad.gdc",
+    "scripts/ai/assault_play.gdc",
 }
 
 
@@ -525,14 +577,84 @@ def encode_gdsc_string(s: str) -> bytes:
 def is_target_script(p: str) -> bool:
     if not p.endswith(".gdc") or p in DEV_LAB_SCRIPTS:
         return False
-    return p.startswith(("scripts/ui/", "scripts/modes/")) or p in (
-        "scripts/core/net.gdc",
-        "scripts/core/faction.gdc",
-        "scripts/core/match_config.gdc",
-        "scripts/core/clip_share.gdc",
-        "scripts/core/demo_front.gdc",
-        "scripts/core/early_access.gdc",
-    )
+    return p.startswith(("scripts/ui/", "scripts/modes/")) or p in EXTRA_TARGET_SCRIPTS
+
+
+def analyze_script_tokens(
+    ids: list[str],
+    consts: list,
+    toks_op: list[tuple[int, int]],
+) -> tuple[set[int], set[int], set[int], set[int]]:
+    """分析单个 GDSC 脚本的 Token 流，精确区分局部风险与跨脚本全局风险。
+
+    返回: (local_unsafe_cidxs, global_unsafe_cidxs, dict_key_cidxs, display_array_cidxs)
+    - local_unsafe_cidxs: 本脚本内所有不可替换常量（字典键、下标键、节点名、==/!=、in、危险调用参数）
+    - global_unsafe_cidxs: 跨脚本逻辑敏感常量（仅 ==/!= 与字符串匹配调用），不再因某脚本字典键连坐全项目
+    - dict_key_cidxs: 仅因作为字典键/match 分支（后接 ':' 0xD4）而标记的常量
+    - display_array_cidxs: 位于 TOOL_NAME / KIND_NAME / CAT_WORD 纯展示数组字面量内的常量
+    """
+    tok_cnt = len(toks_op)
+    const_cnt = len(consts)
+    strict_local: set[int] = set()
+    global_unsafe: set[int] = set()
+    dict_keys: set[int] = set()
+    display_array_cidxs: set[int] = set()
+
+    for ti, (op, data) in enumerate(toks_op):
+        if op == 0x82 and data < len(ids) and ids[data] in DISPLAY_ARRAY_IDS:
+            # 识别 `const TOOL_NAME := [...]` / `TOOL_NAME = [...]` 等展示数组定义
+            arr_start = None
+            for look in range(ti + 1, min(tok_cnt, ti + 8)):
+                lop, _ = toks_op[look]
+                if lop == 0xC9:  # '['
+                    arr_start = look
+                    break
+                if lop in (0xC3, 0xD0, 0xCB):  # newline / ';' / '{'
+                    break
+            if arr_start is not None:
+                depth = 0
+                for j in range(arr_start, tok_cnt):
+                    jop, jd = toks_op[j]
+                    if jop == 0xC9:
+                        depth += 1
+                    elif jop == 0xCA:
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif jop == 0x83 and depth == 1 and 0 <= jd < const_cnt:
+                        display_array_cidxs.add(jd)
+
+        if op != 0x83 or not (0 <= data < const_cnt):
+            continue
+
+        prev_op, _ = toks_op[ti - 1] if ti > 0 else (0, 0)
+        next_op, _ = toks_op[ti + 1] if ti + 1 < tok_cnt else (0, 0)
+        prev2_op, prev2_d = toks_op[ti - 2] if ti > 1 else (0, 0)
+
+        # 1. 跨脚本相等/不等比较：全局 + 局部双重保护
+        if prev_op in (0x88, 0x89) or next_op in (0x88, 0x89):
+            strict_local.add(data)
+            global_unsafe.add(data)
+        # 2. 字典下标 d["key"]（0xC9='[', 0xCA=']'）
+        if prev_op == 0xC9 and next_op == 0xCA:
+            strict_local.add(data)
+        # 3. 字典键或 match 分支 "key": ...（0xD4=':'）——仅局部保护，不连坐其他脚本
+        if next_op == 0xD4:
+            dict_keys.add(data)
+        # 4. 节点名赋值 node.name = "NodeName"（0x9C='='）
+        if prev_op == 0x9C and prev2_op == 0x82 and prev2_d < len(ids) and ids[prev2_d] == "name":
+            strict_local.add(data)
+        # 5. 成员判断 "X" in container（0xBD='in'）
+        if next_op == 0xBD:
+            strict_local.add(data)
+        # 6. 危险方法调用参数（get/has/get_node/ends_with/contains/...）
+        if prev_op in (0xCD, 0xD3) and prev2_op == 0x82 and prev2_d < len(ids) and ids[prev2_d] in UNSAFE_CALL_IDS:
+            strict_local.add(data)
+            if ids[prev2_d] in STR_MATCH_CALLS:
+                global_unsafe.add(data)
+
+    local_unsafe = strict_local | dict_keys
+    return local_unsafe, global_unsafe, dict_keys, display_array_cidxs
 
 
 def analyze_and_compile_scripts(
@@ -542,9 +664,11 @@ def analyze_and_compile_scripts(
     entries: list[dict],
     zh_dict: dict[str, str],
 ) -> tuple[dict[str, bytes], int, int]:
-    """两遍式实时分析：第1遍收集所有脚本中存在比较/键查找风险的敏感词，第2遍安全编译常量表。"""
-    parsed_scripts: list[tuple[str, int, bytes, int, int, list[tuple[int, str | None]], set[int]]] = []
-    unsafe_strings_seen: set[str] = set()
+    """两遍式实时分析：第1遍收集跨脚本 ==/!= 与字符串匹配敏感词，第2遍按作用域安全编译常量表。"""
+    parsed_scripts: list[
+        tuple[str, int, bytes, int, int, list[tuple[int, str | None]], set[int], set[int], set[int]]
+    ] = []
+    global_unsafe_strings: set[str] = set()
 
     with open(bak_path, "rb") as fb:
         for e in entries:
@@ -575,36 +699,29 @@ def analyze_and_compile_scripts(
             toks = [struct.unpack_from("<I", body, tok_start + ti * 8)[0] for ti in range(tok_cnt)]
             toks_op = [(w & 0xFF, w >> 8) for w in toks]
 
-            unsafe_cidxs: set[int] = set()
-            for ti, (op, data) in enumerate(toks_op):
-                if op != 0x83:
-                    continue
-                prev_op, _ = toks_op[ti - 1] if ti > 0 else (0, 0)
-                next_op, _ = toks_op[ti + 1] if ti + 1 < tok_cnt else (0, 0)
-                prev2_op, prev2_d = toks_op[ti - 2] if ti > 1 else (0, 0)
-                if prev_op == 0xCF and next_op == 0xD0:
-                    unsafe_cidxs.add(data)
-                elif next_op == 0xD4:
-                    unsafe_cidxs.add(data)
-                elif prev_op in (0x88, 0x89) or next_op in (0x88, 0x89):
-                    unsafe_cidxs.add(data)
-                elif prev_op in (0xCD, 0xD3) and prev2_op == 0x82 and prev2_d < len(ids) and ids[prev2_d] in UNSAFE_CALL_IDS:
-                    unsafe_cidxs.add(data)
+            local_unsafe, global_unsafe, dict_keys, disp_arr = analyze_script_tokens(ids, consts, toks_op)
 
-            for ci in unsafe_cidxs:
+            for ci in global_unsafe:
                 if 0 <= ci < len(consts) and consts[ci][0] == 4 and consts[ci][1]:
-                    unsafe_strings_seen.add(consts[ci][1])
+                    global_unsafe_strings.add(consts[ci][1])
 
-            parsed_scripts.append((sp, ver, body, const_start, const_end, consts, unsafe_cidxs))
+            parsed_scripts.append((sp, ver, body, const_start, const_end, consts, local_unsafe, dict_keys, disp_arr))
 
     modified_blobs: dict[str, bytes] = {}
     scripts_patched = 0
     consts_patched = 0
 
-    for sp, ver, body, const_start, const_end, consts, unsafe_cidxs in parsed_scripts:
+    for sp, ver, body, const_start, const_end, consts, local_unsafe, dict_keys, disp_arr in parsed_scripts:
+        strict_local = local_unsafe - dict_keys if sp in SYNCED_KEY_SCRIPTS else local_unsafe
+        allow_disp_exempt = sp in DISPLAY_ARRAY_SCRIPTS
+
         cidx_to_zh: dict[int, str] = {}
         for ci, (vt, val) in enumerate(consts):
-            if vt != 4 or not val or ci in unsafe_cidxs or val in unsafe_strings_seen:
+            if vt != 4 or not val:
+                continue
+            if ci in strict_local:
+                continue
+            if val in global_unsafe_strings and not (allow_disp_exempt and ci in disp_arr):
                 continue
             zh = zh_dict.get(val)
             if zh and zh != val:

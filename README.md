@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **真正的一键安装与无损还原**：自动扫描注册表与全盘符 Steam 库定位游戏目录；双击 `一键安装汉化.bat` 数秒内完成备份与注入，双击 `一键还原原版.bat` 0.1 秒内恢复与 Steam 官方清单完全一致的原版封包。
-- **硬核军事与技术术语原样保留**：拒绝机翻味词不达意——`Defilade`、`FOB`、`HQ`、`ATGM`、`MRAP`、`APC`、`IFV`、`UGV`、`FPV`、`IED`、`MANPADS`、`CAS`、`MEDEVAC`、`CQB`、`HESCO`、`TOS`、`BM-13`、`Grad`、`Scud`、`Hind`、`T-72`、`T-90`、`Leopard 2A7V`、`RTS`、`Co-op`、`AI`、`MSAA`、`FPS`、`Vsync`、`UPnP`、`Tailscale` 等专业缩写一律保留英文原貌。
+- **专业军武型号保留 + 中文简称对照**：拒绝机翻味词不达意——`T-72 坦克`、`T-90 坦克`、`Leopard 2 坦克`、`BMP 步战车`、`Bradley 步战车`、`Stryker 装甲车`、`TOS-1A 喷火炮`、`Grad 火箭炮`、`Scud 导弹车`、`MANPADS 防空兵`、`MEDEVAC 医疗车`、`IED 路边炸弹`、`ATGM`、`FOB`、`HQ`、`FPV`、`RTS`、`Co-op`、`AI`、`MSAA`、`FPS`、`Vsync`、`UPnP`、`Tailscale` 等既保留硬核英文型号/缩写，又在建造栏与单位卡上提供清晰中文简称，一眼即懂。
 - **克制有度的本土化表达**：战术按钮、HUD 状态栏干净利落；兵种说明、画质备注、语音教程字幕与大头兵战场气泡适度融入自然玩家语感（如纯手工土木打灰、补给快递截胡、弹药架飞头、核显救星等，点到为止不尬演）。
 - **抗游戏小版本热修**：不依赖死板的字节码偏移，而是在玩家本地实时对 `.gdc` 脚本执行 **Token 词法流静态安全分析**（自动跳过字典键、比较分支与节点索引，严校验 `%s` / `%d` 格式化占位符顺序），并结合 Godot 原生 `TranslationServer`（`Control::atr`）渲染按钮层敏感短词。即使官方半夜推送小补丁，重新运行脚本即可自动创建新版备份并重新注入。
 - **100% 纯净合规与安全透明**：
@@ -52,8 +52,8 @@ defilade-cn-patcher/
 ├── 一键还原原版.bat            # 双击秒级恢复英文原版 Defilade.pck（内置热修防降级保护）
 ├── CHANGELOG.md                # 各版本更新说明
 ├── data/
-│   ├── zh_strings.json         # 4,976 条 GDSC 字节码界面、主菜单、HUD、指南、气泡与提示译文
-│   ├── zh_ui_atr.json          # 118 条按钮/标签层 TranslationServer 映射表
+│   ├── zh_strings.json         # 5,923 条 GDSC 字节码界面、建造栏、属性卡、工事报错、RTS 规则与提示译文
+│   ├── zh_ui_atr.json          # 118 条按钮/标签层 TranslationServer 兜底映射表
 │   ├── tutorial_zh.json        # 10 段语音教程时间轴对齐字幕
 │   └── patch_notes_zh.json     # 游戏内更新日志（按版本号结构化合并，跨热修兼容）
 ├── src/

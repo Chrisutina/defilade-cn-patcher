@@ -30,16 +30,20 @@ class FakeCipher:
         return self._index_by_path[pck_path.resolve()]
 
 
-def _build_synthetic_gdsc(ids: list[str], string_consts: list[str]) -> bytes:
-    """Build a valid GDSC v101 binary blob with the given identifiers and string constants."""
+def _build_synthetic_gdsc(ids: list[str], string_consts: list[str], toks: list[tuple[int, int]] | None = None) -> bytes:
+    """Build a valid GDSC v101 binary blob with the given identifiers, string constants, and optional token stream."""
+    tok_list = toks or []
     body = bytearray()
-    body.extend(struct.pack("<4I", len(ids), len(string_consts), 0, 0))
+    body.extend(struct.pack("<4I", len(ids), len(string_consts), 0, len(tok_list)))
     for ident in ids:
         raw = (ident + "\x00").encode("utf-32le")
         body.extend(struct.pack("<I", len(raw) // 4))
         body.extend(bytes(b ^ 0xB6 for b in raw))
     for s in string_consts:
         body.extend(patcher.encode_gdsc_string(s))
+    for op, data in tok_list:
+        word = (op & 0xFF) | ((data & 0xFFFFFF) << 8)
+        body.extend(struct.pack("<II", word, 1))
     comp = patcher.zstd_compress(bytes(body))
     return b"GDSC" + struct.pack("<II", 101, len(body)) + comp
 
@@ -63,7 +67,120 @@ def _extract_gdsc_strings(raw: bytes) -> list[str]:
 
 class TestPatcherSafetyAndMerge(unittest.TestCase):
     def test_patch_version_bumped(self):
-        self.assertEqual(patcher.PATCH_VERSION, "1.0.1")
+        self.assertEqual(patcher.PATCH_VERSION, "1.1.0")
+
+    def test_scoped_safety_does_not_globally_poison_dict_keys_but_protects_eq_and_node_names(self):
+        # Script A (guide dict): {"TANK": "A tank."} -> "TANK" is ONLY a local dict key
+        toks_dict = [
+            (0xCB, 0),  # {
+            (0x83, 0),  # "TANK"
+            (0xD4, 0),  # :
+            (0x83, 1),  # "A tank."
+            (0xCC, 0),  # }
+        ]
+        # Script B (display + eq + node.name + subscript + str_match):
+        #   TOOL_NAME = ["TANK", "GRAD"]
+        #   if why == "CAN'T AFFORD": pass
+        #   if role == "GRAD": pass
+        #   node.name = "Expiry"
+        #   x = d["KEY"]
+        #   s.ends_with(" MEN")
+        ids_b = ["TOOL_NAME", "why", "role", "node", "name", "d", "s", "ends_with"]
+        consts_b = ["TANK", "GRAD", "CAN'T AFFORD", "Expiry", "KEY", " MEN"]
+        toks_b = [
+            (0x82, 0), (0xD4, 0), (0x9C, 0), (0xC9, 0), (0x83, 0), (0xCF, 0), (0x83, 1), (0xCA, 0),
+            (0x82, 1), (0x88, 0), (0x83, 2),
+            (0x82, 2), (0x88, 0), (0x83, 1),
+            (0x82, 3), (0xD1, 0), (0x82, 4), (0x9C, 0), (0x83, 3),
+            (0x82, 5), (0xC9, 0), (0x83, 4), (0xCA, 0),
+            (0x82, 6), (0xD1, 0), (0x82, 7), (0xCD, 0), (0x83, 5), (0xCE, 0),
+        ]
+        loc_a, glob_a, dkeys_a, disp_a = patcher.analyze_script_tokens(["TOOL"], ["TANK", "A tank."], toks_dict)
+        self.assertIn(0, loc_a)
+        self.assertIn(0, dkeys_a)
+        self.assertNotIn(0, glob_a, "Pure dict key must NOT globally poison other scripts")
+
+        loc_b, glob_b, dkeys_b, disp_b = patcher.analyze_script_tokens(ids_b, consts_b, toks_b)
+        self.assertNotIn(0, loc_b, "TANK in TOOL_NAME display array is locally safe")
+        self.assertIn(0, disp_b)
+        self.assertIn(1, disp_b)
+        self.assertIn(2, glob_b, "== comparison must remain globally protected")
+        self.assertIn(3, loc_b, "node.name = 'Expiry' must be locally protected")
+        self.assertIn(4, loc_b, "d['KEY'] subscript (0xC9..0xCA) must be locally protected")
+        self.assertIn(5, glob_b, "s.ends_with(' MEN') must be globally protected")
+
+    def test_analyze_and_compile_scripts_translates_build_cards_and_syncs_key_tips(self):
+        # Build synthetic PCK blobs in memory via fake cipher
+        # 1) ui_guide_words.gdc: {"TANK": "A tank."}
+        raw_gw = _build_synthetic_gdsc(
+            ["TOOL"],
+            ["TANK", "A tank."],
+            [(0xCB, 0), (0x83, 0), (0xD4, 0), (0x83, 1), (0xCC, 0)],
+        )
+        # 2) command.gdc: const TOOL_NAME := ["TANK", "GRAD"]; if why == "CAN'T AFFORD": pass
+        raw_cmd = _build_synthetic_gdsc(
+            ["TOOL_NAME", "why"],
+            ["TANK", "GRAD", "CAN'T AFFORD"],
+            [
+                (0x82, 0), (0xD4, 0), (0x9C, 0), (0xC9, 0), (0x83, 0), (0xCF, 0), (0x83, 1), (0xCA, 0),
+                (0x82, 1), (0x88, 0), (0x83, 2),
+            ],
+        )
+        # 3) campaign_glass.gdc: if role == "GRAD": pass  (GRAD compared with == here!)
+        raw_cg = _build_synthetic_gdsc(
+            ["role"],
+            ["GRAD"],
+            [(0x82, 0), (0x88, 0), (0x83, 0)],
+        )
+        # 4) key_tips.gdc: KEYS = {"BUILD": "B"} (synced-key script!)
+        raw_kt = _build_synthetic_gdsc(
+            ["KEYS"],
+            ["BUILD", "B"],
+            [(0xCB, 0), (0x83, 0), (0xD4, 0), (0x83, 1), (0xCC, 0)],
+        )
+        # 5) world/defence_line.gdc (newly added target script!)
+        raw_dl = _build_synthetic_gdsc(
+            ["LABEL"],
+            ["FIRE TRENCH"],
+            [(0x82, 0), (0x9C, 0), (0x83, 0)],
+        )
+
+        blobs = {
+            "scripts/ui/ui_guide_words.gdc": raw_gw,
+            "scripts/ui/command.gdc": raw_cmd,
+            "scripts/ui/campaign_glass.gdc": raw_cg,
+            "scripts/ui/key_tips.gdc": raw_kt,
+            "scripts/world/defence_line.gdc": raw_dl,
+        }
+        entries = [{"path": k} for k in blobs]
+
+        class BlobCipher:
+            def read_pck_file(self, fh, file_base, entry):
+                return blobs[entry["path"]]
+
+        zh_dict = {
+            "TANK": "坦克",
+            "A tank.": "一辆主战坦克。",
+            "GRAD": "Grad 火箭炮",
+            "CAN'T AFFORD": "补给不足",
+            "BUILD": "建造工事",
+            "FIRE TRENCH": "火力战壕",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy_bak = Path(tmp) / "Defilade.pck.bak"
+            dummy_bak.write_bytes(b"")
+            modified, _, _ = patcher.analyze_and_compile_scripts(BlobCipher(), dummy_bak, 0, entries, zh_dict)
+
+        # ui_guide_words.gdc: key "TANK" stays English, value "A tank." translated!
+        self.assertEqual(_extract_gdsc_strings(modified["scripts/ui/ui_guide_words.gdc"]), ["TANK", "一辆主战坦克。"])
+        # command.gdc: BOTH "TANK" and "GRAD" in TOOL_NAME translated, while "CAN'T AFFORD" (==) stays protected!
+        self.assertEqual(_extract_gdsc_strings(modified["scripts/ui/command.gdc"]), ["坦克", "Grad 火箭炮", "CAN'T AFFORD"])
+        # campaign_glass.gdc: "GRAD" in role == "GRAD" stays English (not modified)!
+        self.assertNotIn("scripts/ui/campaign_glass.gdc", modified)
+        # key_tips.gdc: synced-key dict translates "BUILD" key so KeyTips.key_for("建造工事") still works!
+        self.assertEqual(_extract_gdsc_strings(modified["scripts/ui/key_tips.gdc"]), ["建造工事", "B"])
+        # world/defence_line.gdc: included in target scripts and translated!
+        self.assertEqual(_extract_gdsc_strings(modified["scripts/world/defence_line.gdc"]), ["火力战壕"])
 
     def test_restore_refuses_to_downgrade_unpatched_pck(self):
         with tempfile.TemporaryDirectory() as tmp:
